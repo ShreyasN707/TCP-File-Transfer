@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TCP File Transfer</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 720px;
+      margin: 40px auto;
+      padding: 0 16px;
+      color: #1f2937;
+      background: #f9fafb;
+    }
+    h1 { font-size: 1.5rem; margin-bottom: 4px; }
+    p.sub { color: #6b7280; margin-top: 0; font-size: 0.95rem; }
+    .card {
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .row { display: flex; gap: 12px; margin-bottom: 12px; }
+    .field { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+    label { font-size: 0.85rem; font-weight: 600; color: #374151; }
+    input[type="text"], input[type="number"], input[type="file"] {
+      padding: 8px 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-size: 0.95rem;
+    }
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 10px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { background: #93c5fd; cursor: not-allowed; }
+    button.secondary { background: #e5e7eb; color: #111827; padding: 6px 12px; font-size: 0.85rem; }
+    progress { width: 100%; height: 14px; margin-top: 12px; }
+    #status { margin-top: 10px; font-size: 0.9rem; color: #374151; white-space: pre-wrap; }
+    .ok { color: #059669; font-weight: 600; }
+    .err { color: #dc2626; font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #f3f4f6; }
+    th { color: #6b7280; font-weight: 600; }
+    .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <h1>TCP File Transfer</h1>
+  <p class="sub">Browser UI bridged to the raw Node.js TCP protocol (4-byte length prefix + JSON + 64 KB chunks + SHA-256).</p>
+
+  <div class="card">
+    <div class="row">
+      <div class="field">
+        <label for="host">Target TCP Host</label>
+        <input id="host" type="text" value="127.0.0.1" />
+      </div>
+      <div class="field">
+        <label for="port">Target TCP Port</label>
+        <input id="port" type="number" value="4000" min="1" max="65535" />
+      </div>
+    </div>
+
+    <div class="field" style="margin-bottom: 14px;">
+      <label for="fileInput">Choose File</label>
+      <input id="fileInput" type="file" />
+    </div>
+
+    <button id="sendBtn">Send Over TCP</button>
+    <progress id="progressBar" value="0" max="100" hidden></progress>
+    <div id="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="header-row">
+      <strong>Received Files (./received)</strong>
+      <button id="refreshBtn" class="secondary">Refresh</button>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Filename</th>
+          <th>Size</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody id="filesBody">
+        <tr><td colspan="3" style="color:#6b7280;">Loading...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    const hostEl = document.getElementById('host');
+    const portEl = document.getElementById('port');
+    const fileEl = document.getElementById('fileInput');
+    const sendBtn = document.getElementById('sendBtn');
+    const progressBar = document.getElementById('progressBar');
+    const statusEl = document.getElementById('status');
+    const filesBody = document.getElementById('filesBody');
+    const refreshBtn = document.getElementById('refreshBtn');
+
+    function formatBytes(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    async function loadReceivedFiles() {
+      try {
+        const res = await fetch('/api/received');
+        const files = await res.json();
+        if (!files.length) {
+          filesBody.innerHTML = '<tr><td colspan="3" style="color:#6b7280;">No files received yet.</td></tr>';
+          return;
+        }
+        filesBody.innerHTML = files.map((f) => `
+          <tr>
+            <td>${escapeHtml(f.name)}</td>
+            <td>${formatBytes(f.size)}</td>
+            <td><a href="/api/received/${encodeURIComponent(f.name)}">Download</a></td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        filesBody.innerHTML = `<tr><td colspan="3" class="err">Failed to load files: ${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    sendBtn.addEventListener('click', () => {
+      const file = fileEl.files[0];
+      const host = hostEl.value.trim();
+      const port = portEl.value.trim();
+
+      if (!file) {
+        statusEl.innerHTML = '<span class="err">Please choose a file first.</span>';
+        return;
+      }
+
+      sendBtn.disabled = true;
+      progressBar.hidden = false;
+      progressBar.value = 0;
+      statusEl.textContent = `Uploading & sending "${file.name}" (${formatBytes(file.size)})...`;
+
+      // Use XMLHttpRequest so we get live upload progress events.
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/send');
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+      xhr.setRequestHeader('X-Host', host);
+      xhr.setRequestHeader('X-Port', port);
+
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          const pct = (e.loaded / e.total) * 100;
+          progressBar.value = pct;
+          statusEl.textContent = `Transferring "${file.name}": ${pct.toFixed(1)}%`;
+        }
+      };
+
+      xhr.onload = () => {
+        sendBtn.disabled = false;
+        try {
+          const data = JSON.parse(xhr.responseText);
+          if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+            progressBar.value = 100;
+            statusEl.innerHTML = `<span class="ok">Server verification: ${data.reply}</span>\n` +
+              `File: ${escapeHtml(data.filename)} (${formatBytes(data.fileSize)})\n` +
+              `Speed: ${data.speedMBps} MB/s | SHA-256: ${data.sha256}`;
+            loadReceivedFiles();
+          } else {
+            statusEl.innerHTML = `<span class="err">Error: ${escapeHtml(data.error || 'Transfer failed')}</span>`;
+          }
+        } catch {
+          statusEl.innerHTML = `<span class="err">Unexpected response: ${escapeHtml(xhr.responseText)}</span>`;
+        }
+      };
+
+      xhr.onerror = () => {
+        sendBtn.disabled = false;
+        statusEl.innerHTML = '<span class="err">Network error talking to web bridge.</span>';
+      };
+
+      xhr.send(file);
+    });
+
+    refreshBtn.addEventListener('click', loadReceivedFiles);
+    loadReceivedFiles();
+  </script>
+</body>
+</html>
